@@ -1,0 +1,260 @@
+% Intro to AI (TAICA 115-1) -- Homework 1: Final Project Proposal
+% Based on the CVPR 2026 author kit. Compile with XeLaTeX (needed for Chinese names):
+%   latexmk -xelatex main.tex
+
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+\usepackage{cvpr}              % camera-ready mode: no ruler, author names visible
+
+\usepackage{xeCJK}
+\setmainfont{texgyretermes}[Extension=.otf, UprightFont=*-regular, BoldFont=*-bold, ItalicFont=*-italic, BoldItalicFont=*-bolditalic]  % Times, as in cvpr.sty (fontspec overrides \usepackage{times})
+\setsansfont{texgyreheros}[Extension=.otf, UprightFont=*-regular, BoldFont=*-bold, ItalicFont=*-italic, BoldItalicFont=*-bolditalic]
+\setCJKmainfont{PingFang TC}
+\xeCJKsetup{CJKecglue={\hskip 0.15em plus 0.05em}}
+\xeCJKDeclareCharClass{CJK}{"25CB}
+
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,calc,decorations.pathmorphing}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{tabularx}
+\usepackage{microtype}
+
+\definecolor{cvprblue}{rgb}{0.21,0.49,0.74}
+\usepackage[breaklinks,colorlinks,allcolors=cvprblue]{hyperref}
+
+\def\paperID{HW1}
+\def\confName{CVPR}
+\def\confYear{2026}
+
+\newcommand{\eo}{EO\xspace}
+\newcommand{\ir}{IR\xspace}
+\renewcommand{\paragraph}[1]{\vspace{0.25em}\noindent\textbf{#1}\hspace{0.4em}}
+
+\title{Progressive Multimodal Solar Panel Defect Detection and Root Cause Analysis\\
+via Few-Shot Learning, Diffusion-Based Data Generation, and Vision-Language Models}
+
+\author{國立中央大學 114502540 黃士育}
+
+\begin{document}
+\maketitle
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\begin{abstract}
+Drone inspection of photovoltaic (PV) plants yields paired visible-light (\eo) and thermal-infrared (\ir) images, but maintenance needs what off-the-shelf detectors lack: tight localization of dense modules, recognition of rare defects from few examples, and an explanation of \emph{why} a module failed.
+We propose a \emph{progressive} multimodal framework that
+(i) localizes every module as a quadrilateral,
+(ii) recognizes cracks and hotspots with a prototype-based few-shot classifier with \eo--\ir fusion,
+(iii) enlarges the scarce defect set with a mask-conditioned diffusion generator whose samples inherit their labels, and
+(iv) writes Chinese root-cause descriptions with a retrieval-augmented vision-language model (VLM).
+On the AI CUP 2026 PV benchmark we expect to clearly surpass the official baseline (0.6523), with the largest gains in the low-shot regime.
+\end{abstract}
+
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Introduction}
+\label{sec:intro}
+
+\paragraph{Motivation.}
+Solar PV is a pillar of Taiwan's 2050 net-zero pathway, and as plants grow to hundreds of thousands of modules, maintenance becomes the bottleneck:
+cracks caused by transport, hail or thermal cycling, and hotspots caused by cell mismatch, partial shading or bypass-diode failure silently reduce yield and, in severe cases, become fire hazards~\cite{kontges2014review}.
+Drone-mounted \eo and \ir cameras survey a plant within hours~\cite{jahn2018review}, yet the imagery is still reviewed by hand, while operators need to know \emph{which} module is faulty and \emph{why} to dispatch the right crew.
+
+
+\paragraph{Problem definition.}
+We address the AI CUP 2026 PV inspection task.
+Each scene is captured as an \eo image $I^{E}$ ($1920\times1080$) and an \ir image $I^{I}$ ($640\times512$) that show the same array but are \emph{not} pixel-registered.
+For each image the system outputs $\hat{\mathcal{Y}}=\{(P_k,c_k,r_k)\}_k$, where $P_k$ is a polygon enclosing one module,
+$c_k\in\{\texttt{solar\_panel},\texttt{crack},\texttt{hotspot}\}$ is its state (cracks are annotated in \eo, hotspots in \ir),
+and $r_k$ is a Chinese root-cause sentence for every anomalous module. The official score is
+\begin{equation}
+  S = 0.7\,\mathrm{F1}_{\mathrm{TIoU}} + 0.3\,\mathrm{F1}_{\mathrm{text}},
+  \label{eq:score}
+\end{equation}
+where $\mathrm{F1}_{\mathrm{TIoU}}$ is a detection F1 under the tightness-aware IoU~\cite{liu2019tightness}, which penalizes both under-covering a module and spilling into its neighbors, and $\mathrm{F1}_{\mathrm{text}}$ is the BERTScore F1~\cite{zhang2020bertscore} between generated and reference reasons.
+The training set provides 1,046 \eo--\ir pairs with more than 56k annotated modules, of which fewer than 800 are anomalous (roughly 1:70), a long-tailed, few-shot regime.
+Four difficulties follow:
+(i)~dense, nearly touching modules under perspective distortion demand \emph{tight} polygons rather than loose boxes;
+(ii)~defects are rare and visually subtle compared with the dominant normal class;
+(iii)~the two modalities carry complementary but unaligned evidence; and
+(iv)~explanations must be fluent, physically plausible Chinese.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  font=\scriptsize,
+  stage/.style={draw=cvprblue, thick, rounded corners=2pt, fill=cvprblue!8,
+                align=center, minimum height=0.95cm, text width=1.32cm, inner sep=1.5pt},
+  io/.style={draw=gray, rounded corners=2pt, fill=gray!10, align=center,
+             minimum height=0.95cm, text width=0.85cm, inner sep=1.5pt},
+  arr/.style={-{Stealth[length=4pt]}, thick},
+  lab/.style={font=\tiny, align=center, inner sep=1pt},
+  node distance=0.2cm]
+  \node[io] (in) {\eo\\+\\\ir};
+  \node[stage, right=of in] (s1) {\textbf{I. Quad}\\\textbf{localization}\\$\{P_k\}$};
+  \node[stage, right=of s1] (s2) {\textbf{II. Few-shot}\\\textbf{recognition}\\$c_k$ {\tiny(EO+IR)}};
+  \node[stage, right=of s2] (s4) {\textbf{IV. VLM}\\\textbf{root cause}\\$r_k$};
+  \node[io, right=of s4, text width=1.33cm] (out) {output\\$(P_k,c_k,r_k)$};
+  \path (s1.south) -- (s4.south) coordinate[midway] (mid);
+  \node[draw=orange!80!black, thick, rounded corners=2pt, fill=orange!10, align=center,
+        inner sep=2pt, text width=5.0cm, below=0.62cm of mid] (s3)
+    {\textbf{III. Diffusion synthesis} (LoRA + ControlNet)\\inpaints defects into normal modules};
+  \draw[arr] (in) -- (s1);
+  \draw[arr] (s1) -- (s2);
+  \draw[arr] (s2) -- (s4);
+  \draw[arr] (s4) -- (out);
+  \draw[arr, orange!80!black] (s1.south) -- node[lab, left]{normal\\crops} (s1.south |- s3.north);
+  \draw[arr, orange!80!black] ([xshift=5pt]s2.south |- s3.north) -- node[lab, right]{synthetic\\defects} ([xshift=5pt]s2.south);
+  \draw[arr, dashed, gray] ([xshift=-5pt]s2.south) -- node[lab, left, text=gray]{filter} ([xshift=-5pt]s2.south |- s3.north);
+  \draw[arr, orange!80!black] (s4.south |- s3.north) -- node[lab, right]{(image,\\reason)} (s4.south);
+\end{tikzpicture}
+\caption{Overview: \emph{where} (I) $\rightarrow$ \emph{what} (II) $\rightarrow$ \emph{why} (IV); Stage~III feeds filtered synthetic defects to Stages~II and~IV.}
+\label{fig:overview}
+\end{figure}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\begin{figure*}[t]
+\centering
+% ---------- (a) EO schematic ----------
+\begin{subfigure}[b]{0.33\textwidth}
+\centering
+\begin{tikzpicture}[x=1cm,y=0.82cm]
+  \fill[black] (0,0) rectangle (5.4,2.75);
+  \begin{scope}[shift={(0.35,0.2)}, xslant=0.12]
+    \foreach \i in {0,...,3} \foreach \j in {0,...,2} {
+      \fill[blue!45!black] (\i*1.12,\j*0.78) rectangle ++(1.06,0.72);
+      \foreach \u in {0.265,0.53,0.795} \draw[blue!20!gray, very thin] (\i*1.12+\u,\j*0.78) -- ++(0,0.72);
+      \draw[green!75!black, semithick] (\i*1.12,\j*0.78) rectangle ++(1.06,0.72);
+    }
+    \draw[red, very thick] (2.24,0.78) rectangle ++(1.06,0.72);
+    \draw[white, thick, decorate, decoration={zigzag, segment length=3pt, amplitude=1.2pt}]
+      (2.32,1.42) -- (2.75,1.10) -- (3.22,0.86);
+    \draw[white, thin] (2.75,1.10) -- (2.95,1.44);
+    \node[red, font=\tiny\bfseries, fill=white, inner sep=1pt, anchor=south] at (2.77,2.38) {crack 0.94};
+    \draw[red, thin] (2.77,2.38) -- (2.77,1.50);
+  \end{scope}
+  \node[font=\tiny, text=white, fill=red!70!black, fill opacity=0.85, text opacity=1, inner sep=1.5pt, anchor=south] at (2.7,0.03) {$r_k$：模組玻璃受外力撞擊破裂，裂痕延伸至電池片};
+\end{tikzpicture}
+\caption{\eo: green = \texttt{solar\_panel}, red = \texttt{crack}.}
+\end{subfigure}\hfill
+% ---------- (b) IR schematic ----------
+\begin{subfigure}[b]{0.33\textwidth}
+\centering
+\begin{tikzpicture}[x=1cm,y=0.82cm]
+  \fill[black] (0,0) rectangle (5.4,2.75);
+  \begin{scope}[shift={(0.35,0.2)}, xslant=0.12]
+    \foreach \i in {0,...,3} \foreach \j in {0,...,2} {
+      \fill[violet!55!black] (\i*1.12,\j*0.78) rectangle ++(1.06,0.72);
+      \draw[green!75!black, semithick] (\i*1.12,\j*0.78) rectangle ++(1.06,0.72);
+    }
+    \shade[inner color=yellow, outer color=violet!55!black] (2.77,1.14) circle (0.30);
+    \draw[orange, very thick] (2.24,0.78) rectangle ++(1.06,0.72);
+    \node[orange!90!black, font=\tiny\bfseries, fill=white, inner sep=1pt, anchor=south] at (2.77,2.38) {hotspot 0.88};
+    \draw[orange, thin] (2.77,2.38) -- (2.77,1.50);
+  \end{scope}
+  \node[font=\tiny, text=black, fill=orange!80, fill opacity=0.9, text opacity=1, inner sep=1.5pt, anchor=south] at (2.7,0.03) {$r_k$：推測模組破裂使導電路徑受損，局部電阻升高發熱};
+\end{tikzpicture}
+\caption{\ir: orange = \texttt{hotspot}.}
+\end{subfigure}\hfill
+% ---------- (c) hypothesized few-shot curve ----------
+\begin{subfigure}[b]{0.31\textwidth}
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=5.6cm, height=3.25cm,
+  xmode=log, log basis x=10,
+  xtick={5,10,20,50,100,300}, xticklabels={5,10,20,50,100,all},
+  ymin=0.2, ymax=0.9, ytick={0.2,0.4,0.6,0.8},
+  xlabel={real defect shots $K$}, ylabel={defect F1},
+  label style={font=\scriptsize}, tick label style={font=\tiny},
+  legend style={font=\tiny, at={(0.98,0.03)}, anchor=south east, inner sep=1pt},
+  grid=major, grid style={gray!20}]
+  \addplot[mark=o, gray, thick] coordinates {(5,0.30) (10,0.40) (20,0.50) (50,0.60) (100,0.66) (300,0.72)};
+  \addplot[mark=*, cvprblue, thick] coordinates {(5,0.46) (10,0.55) (20,0.62) (50,0.68) (100,0.72) (300,0.76)};
+  \legend{real only, real + diffusion}
+\end{axis}
+\end{tikzpicture}
+\caption{Hypothesized, not measured.}
+\end{subfigure}
+\caption{Expected results. (a,b) Target output on one \eo--\ir scene pair: a tight quadrilateral per module, plus class, confidence and a Chinese root cause $r_k$ for anomalies. (c) Expected E3 outcome: synthesis helps most when real shots $K$ are scarce.}
+\label{fig:expected}
+\end{figure*}
+
+\paragraph{Existing solutions.}
+PV-specific works classify defects in electroluminescence images of single cells with CNNs or attention networks~\cite{deitsch2019automatic,su2021deep}; they assume laboratory imaging and abundant labels, and output neither locations nor explanations.
+Instance segmentation~\cite{he2017mask} and promptable foundation models~\cite{kirillov2023segment} localize objects well but ignore tightness between adjacent instances.
+Industrial anomaly detection learns from normal data only~\cite{roth2022towards} or transfers CLIP to zero/few-shot settings~\cite{jeong2023winclip}; such methods flag ``something unusual'' but cannot name the defect type, let alone its cause.
+Metric-based few-shot classifiers~\cite{snell2017prototypical} on self-supervised features~\cite{oquab2024dinov2} generalize from a handful of examples, and defect generators based on GANs~\cite{duan2023few} or latent diffusion~\cite{rombach2022high,hu2024anomalydiffusion} with spatial control~\cite{zhang2023adding} attack data scarcity directly.
+Finally, VLMs~\cite{liu2023visual,wang2024qwen2vl} and their industrial variants~\cite{gu2024anomalygpt} can describe anomalies in language, but they are trained on English, single-modality RGB data and know little about PV failure physics.
+No existing system jointly handles tight dense localization, few-shot multimodal recognition and Chinese root-cause explanation.
+
+\paragraph{Proposed approach.}
+We propose a progressive pipeline (\cref{fig:overview}) in which each stage solves an easier sub-problem and hands a more focused input to the next, from \emph{where} (polygons) to \emph{what} (defect state) to \emph{why} (root cause), while a diffusion generator with a classifier-in-the-loop filter feeds the data-starved recognition stage.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Method}
+\label{sec:method}
+
+\paragraph{Stage I: quadrilateral module localization.}
+Normal modules are abundant, so we train with full supervision a Mask R-CNN~\cite{he2017mask} (FPN backbone, one class ``module'') extended with a corner head that regresses the ordered offsets $\Delta\in\mathbb{R}^{8}$ of four corners relative to each proposal:
+$\mathcal{L}_{\mathrm{I}}=\mathcal{L}_{\mathrm{cls}}+\mathcal{L}_{\mathrm{box}}+\mathcal{L}_{\mathrm{mask}}+\lambda\,\min_{\pi}\lVert\Delta-\pi(\Delta^{*})\rVert_{1}$,
+where $\pi$ ranges over the cyclic orderings of the ground-truth corners.
+Masks and corners are fused into a minimum-area quadrilateral, duplicates are removed by polygon NMS, and ambiguous cases are refined by box-prompted SAM~\cite{kirillov2023segment}; \eo and \ir use separate weights.
+
+\begin{table}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\linewidth}{@{}l >{\hsize=1.1\hsize}X >{\hsize=0.9\hsize}X@{}}
+\toprule
+ & Compared variants & Expected outcome \\
+\midrule
+E1 & box / mask / mask + corners (+SAM) & $\mathrm{F1}_{\mathrm{TIoU}}\uparrow$ (tighter fit) \\
+E2 & CE / focal / proto / + \eo--\ir fusion & defect recall $\uparrow$ \\
+E3 & none / GAN~\cite{duan2023few} / diffusion / + filter & gain largest at small $K$ \\
+E4 & NN / zero-shot / LoRA / RAG+MBR & $\mathrm{F1}_{\mathrm{text}}\uparrow$ each step \\
+E5 & full pipeline vs.\ baseline & $S > 0.6523$ \\
+\bottomrule
+\end{tabularx}
+\caption{Planned experiments and expected outcomes.}
+\label{tab:plan}
+\end{table}
+
+\paragraph{Stage II: few-shot recognition with \eo--\ir fusion.}
+Each polygon $P_k$ is rectified by a homography into a canonical $224\times224$ crop $x_k$ with a thin context ring.
+A frozen DINOv2 ViT-B~\cite{oquab2024dinov2} with a light adapter $h_\theta$ yields $z_k=h_\theta(\phi(x_k))$.
+Because the two images are not registered, cross-modal evidence is injected at the scene level: $\tilde z_k = z_k + \mathrm{Attn}(z_k, G^{\bar m})$, where $G^{\bar m}$ are patch tokens of the \emph{other} modality's image.
+Classification uses prototypes~\cite{snell2017prototypical}, $p(c\mid x_k)=\operatorname{softmax}_c\!\big(-\lVert\tilde z_k-\mu_c\rVert^2/\tau\big)$, with $\mu_c$ the mean support embedding of class $c$.
+We train with $N$-way $K$-shot episodes plus a focal loss~\cite{lin2017focal} over all crops to counter the 1:70 imbalance, and append a PatchCore~\cite{roth2022towards} anomaly score against a memory bank of normal modules to catch unseen defect types.
+
+\paragraph{Stage III: diffusion-based defect synthesis.}
+For each modality we fine-tune a Stable Diffusion inpainting model~\cite{rombach2022high} with LoRA~\cite{hu2022lora} on the real defect crops.
+To synthesize, we take a normal crop $x_n$ from Stage~I, sample a defect mask $M$ inside it from a learned mask prior~\cite{hu2024anomalydiffusion}, and inpaint $x_s=\mathcal{G}(x_n, M, \text{prompt}, E(x_n))$, where a ControlNet~\cite{zhang2023adding} on the edge map $E(x_n)$ preserves frame and cell-grid geometry.
+Pasting $x_s$ back yields a free label: polygon from the host module, class from the prompt, and a real reason of that class for Stage~IV.
+A sample is kept only if the real-data Stage~II classifier assigns $p(c\mid x_s)\in[\alpha,\beta]$ (realistic but not redundant) and its LPIPS distance to the nearest real defect exceeds $\delta$ (diverse).
+Training is \emph{progressive}: over rounds $t=1,\dots,T$ the synthetic-to-real ratio $\rho_t$ grows (\eg $0.25\!\rightarrow\!1$) and the filter is refreshed.
+
+\paragraph{Stage IV: root-cause generation with a VLM.}
+We fine-tune Qwen2-VL-7B~\cite{wang2024qwen2vl} with LoRA.
+The prompt holds the anomalous crop, its scene context, the other modality's image, the predicted class and confidence, and the $k{=}5$ reference reasons whose crops are nearest in DINOv2 space (keeping the annotation style); training uses token cross-entropy on real and filtered synthetic pairs.
+At inference we sample a candidate set $\mathcal{C}$ and apply minimum-Bayes-risk decoding with BERTScore as the utility, $r^{*}=\arg\max_{r\in\mathcal{C}}\sum_{r'\in\mathcal{C}}\mathrm{BS}(r,r')$, directly targeting $\mathrm{F1}_{\mathrm{text}}$ in \cref{eq:score}.
+
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Expected Results}
+\label{sec:results}
+
+\cref{fig:expected} sketches the target output and \cref{tab:plan} the planned ablations, scored with \cref{eq:score} on scene-level 5-fold cross-validation (\eo and \ir of a scene share a fold), then on the leaderboard.
+We expect fusion to help most on modules that one modality alone leaves ambiguous, and aim for a final $S$ clearly above the 0.6523 baseline.
+
+
+{
+    \footnotesize
+    \setlength{\bibsep}{0pt plus 0.3ex}
+    \bibliographystyle{ieeenat_fullname}
+    \bibliography{refs}
+}
+
+\end{document}

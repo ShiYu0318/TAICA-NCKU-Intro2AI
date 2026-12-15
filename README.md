@@ -6,9 +6,9 @@
 
 | 作業 | 主題 |
 |---|---|
-| [HW1](HW/HW1) | AI CUP 2026 競賽提案（CVPR 格式，比賽結束前不公開） |
+| [HW1](HW/HW1) | AI CUP 2026 競賽提案（CVPR 格式） |
 | [HW2](HW/HW2) | 未知地圖探索 Agent |
-| [HW3](HW/HW3) | AI CUP 2026 期中報告（CVPR 格式，比賽結束前不公開） |
+| [HW3](HW/HW3) | AI CUP 2026 期中報告（CVPR 格式） |
 | [HW4](HW/HW4) | Kalman Filter 外送員位置追蹤 |
 
 ## 資料夾結構
