@@ -1,0 +1,15 @@
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.xdv
+*.synctex.gz
+*.nav
+*.snm
+*.toc
+
+# 45 MB demo video, already on YouTube (link is in the report)
+/video.mp4

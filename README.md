@@ -10,6 +10,7 @@
 | [HW2](HW/HW2) | 未知地圖探索 Agent |
 | [HW3](HW/HW3) | AI CUP 2026 期中報告（CVPR 格式） |
 | [HW4](HW/HW4) | Kalman Filter 外送員位置追蹤 |
+| [HW5](HW/HW5) | AI CUP 2026 期末報告、投影片與影片講稿（CVPR 格式） |
 
 ## 資料夾結構
 
@@ -23,4 +24,4 @@ HW/HWn/
 └── .gitignore     # 該作業專屬的忽略規則
 ```
 
-報告類作業（HW1、HW3）繳交的是 LaTeX 原始碼資料夾，放在 `submission/`。
+報告類作業（HW1、HW3、HW5）繳交的是 LaTeX 原始碼資料夾，放在 `submission/`。

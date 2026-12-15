@@ -1,0 +1,665 @@
+% Intro to AI (TAICA 115-1) -- Homework 5: Final Report (builds on HW3, the mid-term report)
+% Based on the CVPR 2026 author kit. Compile with XeLaTeX (needed for Chinese names):
+%   latexmk -xelatex main.tex
+% Text added or changed since HW3 is blue (\nb{...} and {\color{blue} ...}); HW3 text is black.
+
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+\usepackage{cvpr}              % camera-ready mode: no ruler, author names visible
+
+\usepackage{xeCJK}
+\setmainfont{texgyretermes}[Extension=.otf, UprightFont=*-regular, BoldFont=*-bold, ItalicFont=*-italic, BoldItalicFont=*-bolditalic]  % Times, as in cvpr.sty (fontspec overrides \usepackage{times})
+\setsansfont{texgyreheros}[Extension=.otf, UprightFont=*-regular, BoldFont=*-bold, ItalicFont=*-italic, BoldItalicFont=*-bolditalic]
+\setCJKmainfont{PingFang TC}
+\xeCJKsetup{CJKecglue={\hskip 0.15em plus 0.05em}}
+\xeCJKDeclareCharClass{CJK}{"25CB}
+
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,calc,decorations.pathmorphing}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{tabularx}
+\usepackage{microtype}
+\usepackage{graphicx}
+
+\definecolor{cvprblue}{rgb}{0.21,0.49,0.74}
+\usepackage[breaklinks,colorlinks,allcolors=cvprblue]{hyperref}
+
+\def\paperID{HW5}
+\def\confName{CVPR}
+\def\confYear{2026}
+
+\newcommand{\eo}{EO\xspace}
+\newcommand{\ir}{IR\xspace}
+\renewcommand{\paragraph}[1]{\vspace{0.25em}\noindent\textbf{#1}\hspace{0.4em}}
+\newcommand{\hwthree}[1]{#1}               % HW3 text (plain)
+\newcommand{\nb}[1]{\textcolor{blue}{#1}}  % added or changed for HW5
+\newcommand{\nbb}{\color{blue}}              % blue for a whole block: {\nbb ...}
+
+\title{Progressive Multimodal Solar Panel Defect Detection and Root Cause Analysis\\
+via Few-Shot Learning, Diffusion-Based Data Generation, and Vision-Language Models\\
+\nb{\large Final Report: From a Locate--Classify--Explain Pipeline to Site-Level Data Generation}\\[6pt]
+\nb{\normalsize Demo video: \url{https://youtu.be/UjVcqBHtwPs}}}
+
+\author{國立中央大學 114502540 黃士育}
+
+\begin{document}
+\maketitle
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\begin{abstract}
+Drone inspection of photovoltaic (PV) plants yields paired visible-light (\eo) and thermal-infrared (\ir) images, but maintenance needs what off-the-shelf detectors lack: tight localization of dense modules, recognition of rare defects from few examples, and an explanation of \emph{why} a module failed.
+{%
+\nb{This final report describes the system built over the two months of the AI CUP 2026 competition and what the data taught us.}
+Our system follows the order the task itself prescribes:
+(i) a YOLO26 instance-segmentation model localizes \emph{every} module, with scale-adaptive re-inference for distant arrays and class-aware polygon de-duplication;
+(ii) each module is then classified as normal, crack or hotspot from detector evidence and a DINOv2 same-image-context classifier, and a training-free local thermal-contrast score is studied as a third source;
+(iii) a Chinese root cause is selected by cross-modal rules derived from the training annotations.
+Three findings drove most of the progress: distant \eo views produce only false cracks; the text score is a harmonic mean over cause categories, so cause \emph{coverage} matters more than sentence quality; and among three validation protocols we compared, only holding out whole sites, as defined by the organizers' 12 groups, predicts the leaderboard.
+{\nbb Since the mid-term, three additions carried the progress: a \emph{template-residual} filter that removes bright spots shared by every module of an image (junction boxes), a YOLO26x-seg localizer trained on cloud GPUs, and a \emph{site classifier} trained only on procedurally generated pseudo-colored PV sites, which reaches a pooled AP of 0.88 on real training \ir (0.52 when the sites with hotspots are excluded from generation) against 0.20 for the best training-free score.
+A zero-shot VLM judge (Qwen3-VL-4B) and a classifier pretrained on an external thermal dataset were evaluated and rejected on held-out evidence.
+Across 81 scored submissions (100 generated), the Public score rose from 0.138 to \textbf{0.8351} (official baseline 0.6523; F1$_\text{text}$ = 1.0).
+The remaining gap to the best Public score at the time of writing (0.9451) still lies mostly in hotspots on pseudo-colored thermal images.}}
+\end{abstract}
+
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Introduction}
+\label{sec:intro}
+
+\paragraph{Motivation.}
+Solar PV is a pillar of Taiwan's 2050 net-zero pathway, and as plants grow to hundreds of thousands of modules, maintenance becomes the bottleneck:
+cracks caused by transport, hail or thermal cycling, and hotspots caused by cell mismatch, partial shading or bypass-diode failure silently reduce yield and, in severe cases, become fire hazards~\cite{kontges2014review}.
+Drone-mounted \eo and \ir cameras survey a plant within hours~\cite{jahn2018review}, yet the imagery is still reviewed by hand, while operators need to know \emph{which} module is faulty and \emph{why} to dispatch the right crew.
+
+
+\paragraph{Problem definition.}
+We address the AI CUP 2026 PV inspection task.
+Each scene is captured as an \eo image $I^{E}$ ($1920\times1080$) and an \ir image $I^{I}$ ($640\times512$) that show the same array but are \emph{not} pixel-registered.
+For each image the system outputs $\hat{\mathcal{Y}}=\{(P_k,c_k,r_k)\}_k$, where $P_k$ is a polygon enclosing one module,
+$c_k\in\{\texttt{solar\_panel},\texttt{crack},\texttt{hotspot}\}$ is its state (cracks are annotated in \eo, hotspots in \ir),
+and $r_k$ is a Chinese root-cause sentence for every anomalous module. The official score is
+\begin{equation}
+  S = 0.7\,\mathrm{F1}_{\mathrm{TIoU}} + 0.3\,\mathrm{F1}_{\mathrm{text}}.
+  \label{eq:score}
+\end{equation}
+{%
+The official evaluation kit, released after HW1, fixes both terms.
+$\mathrm{F1}_{\mathrm{TIoU}}$ averages a per-class F1 in which every ground truth $g$ earns $r(g)=\mathrm{IoU}(g,p)\cdot|g\cap p|/|g|$ from the prediction $p$ with the largest overlap, every prediction earns $s(p)=\mathrm{IoU}(p,g)\,(1-o)$ with $o$ the fraction of $p$ lying on \emph{other} modules of the same class, and duplicates score zero but still count in the denominator; recall and precision are pooled over the whole subset.
+$\mathrm{F1}_{\mathrm{text}}$ is not a plain BERTScore~\cite{zhang2020bertscore}: anomalies matched at IoU $\geq 0.5$ are scored against the reference sentences of their hidden \emph{cause category}, the per-category means are combined by a \emph{harmonic} mean $\bar m$, and $\mathrm{F1}_{\mathrm{text}}=\mathrm{clip}\big((\bar m-0.3)/0.4,0,1\big)$.
+Hence a single category with no matched anomaly sets the whole text term to zero.}
+The training set provides 1,046 \eo--\ir pairs with more than 56k annotated modules, of which fewer than 800 are anomalous (roughly 1:70), a long-tailed, few-shot regime.
+\hwthree{Of these, 352 cracks lie among 29,905 \eo modules and 444 hotspots among 26,701 \ir modules, and the organizers group the images into 12 sites.}
+Four difficulties follow:
+(i)~dense, nearly touching modules under perspective distortion demand \emph{tight} polygons rather than loose boxes;
+(ii)~defects are rare and visually subtle compared with the dominant normal class;
+(iii)~the two modalities carry complementary but unaligned evidence; and
+(iv)~explanations must be fluent, physically plausible Chinese.
+
+{%
+\paragraph{What changed after the test set was released.}
+The 696 test pairs differ from training in three ways that the proposal could not anticipate (\cref{fig:data}a):
+(v)~200 test \ir images (28.7\%) are \emph{pseudo-colored} with a palette whose brightest end saturates, while every training \ir image is grayscale;
+(vi)~many arrays are imaged from far away: in 276 of the 696 \eo test images the modules are so small that Stage~I enlarges the image by more than 2.5 times;
+and (vii)~the leaderboard scores two undisclosed subsets of the same test images: a Public subset shown during the competition and a Private subset (12/01--12/04) that alone decides the ranking, judged on the \emph{last} valid submission and followed by a code review.
+We therefore optimize for generalization: every choice is made on offline validation and the Public board is used only to calibrate.}
+
+\begin{figure}[t]
+\centering
+
+\begin{tikzpicture}[
+  font=\scriptsize,
+  stage/.style={draw=blue, thick, rounded corners=2pt, fill=blue!6,
+                align=center, minimum height=1.0cm, text width=1.40cm, inner sep=1.5pt},
+  io/.style={draw=gray, rounded corners=2pt, fill=gray!10, align=center,
+             minimum height=1.0cm, text width=0.80cm, inner sep=1.5pt, text=black},
+  arr/.style={-{Stealth[length=4pt]}, thick, blue},
+  lab/.style={font=\tiny, align=center, inner sep=1pt},
+  node distance=0.18cm]
+  \node[io] (in) {\eo\\+\\\ir};
+  \node[stage, right=of in] (s1) {\textbf{I. Localize}\\every module\\{\tiny \nb{YOLO26x-seg}}};
+  \node[stage, right=of s1] (s2) {\textbf{II. Classify}\\each module\\{\tiny once}};
+  \node[stage, right=of s2] (s4) {\textbf{III. Explain}\\cross-modal\\{\tiny cause rules}};
+  \node[io, right=of s4, text width=1.15cm] (out) {output\\$(P_k,c_k,r_k)$};
+  \node[draw=blue!70, dashed, rounded corners=2pt, fill=white, align=left, text width=3.55cm, inner sep=2pt,
+        below=0.55cm of s1.south west, anchor=north west] (pre)
+    {\textbf{IR normalization}: \nb{BT.601 luminance} of pseudo-colored \ir; \textbf{zoom}: re-infer far arrays at module scale; \textbf{polygon NMS}\nb{; corner blending; foreground fill}};
+  \node[draw=blue!70, dashed, rounded corners=2pt, fill=white, align=left, text width=3.35cm, inner sep=2pt,
+        right=0.2cm of pre] (cls)
+    {crack $\leftarrow$ \eo detector coverage\nb{ + DINOv2 crack classifier}; hotspot $\leftarrow$ synthetic-data YOLO $\cup$ DINOv2\nb{, template residual, synthetic-site CNN}};
+  \draw[arr] (in) -- (s1);
+  \draw[arr] (s1) -- (s2);
+  \draw[arr] (s2) -- (s4);
+  \draw[arr] (s4) -- (out);
+  \draw[blue!70, dashed] (s1.south) -- (s1.south |- pre.north);
+  \draw[blue!70, dashed] (s2.south) -- (s2.south |- cls.north);
+\end{tikzpicture}
+\caption{\hwthree{Implemented pipeline (replaces the HW1 overview). The order follows the task definition: \emph{where} every module is, \emph{what} each module is, and \emph{why} each anomaly occurred. We call this design \emph{module-first}: the image is first cut into individual modules, and classification and root-cause analysis then operate module by module, so every module is output exactly once.}}
+\label{fig:overview}
+\end{figure}
+
+\paragraph{Existing solutions.}
+PV-specific works classify defects in electroluminescence images of single cells with CNNs or attention networks~\cite{deitsch2019automatic,su2021deep}; they assume laboratory imaging and abundant labels, and output neither locations nor explanations.
+Instance segmentation~\cite{he2017mask} and promptable foundation models~\cite{kirillov2023segment} localize objects well but ignore tightness between adjacent instances.
+Industrial anomaly detection learns from normal data only~\cite{roth2022towards} or transfers CLIP to zero/few-shot settings~\cite{jeong2023winclip}; such methods flag ``something unusual'' but cannot name the defect type, let alone its cause.
+Metric-based few-shot classifiers~\cite{snell2017prototypical} on self-supervised features~\cite{oquab2024dinov2} generalize from a handful of examples, and defect generators based on GANs~\cite{duan2023few} or latent diffusion~\cite{rombach2022high,hu2024anomalydiffusion} with spatial control~\cite{zhang2023adding} attack data scarcity directly.
+Finally, VLMs~\cite{liu2023visual,wang2024qwen2vl} and their industrial variants~\cite{gu2024anomalygpt} can describe anomalies in language, but they are trained on English, single-modality RGB data and know little about PV failure physics.
+{%
+The organizers' baseline couples a YOLOv7-family PRB-FPN detector~\cite{wang2023yolov7,chen2021prbfpn} at $1280$ pixels with a fine-tuned Qwen2.5-0.5B~\cite{qwen2025qwen25} that writes the reason from the detected boxes, and scores 0.6523.
+Real-time detectors of the YOLO family~\cite{jocher2023yolo} now provide instance masks at a fraction of Mask R-CNN's cost.
+In thermography practice a hotspot is judged by its temperature \emph{relative} to comparable modules~\cite{iec62446-3}, which motivates our same-image contrast features.
+Finally, machine-learning evaluations are known to be inflated by leakage between near-duplicate training and test items~\cite{kapoor2023leakage}, an effect we quantify for this dataset in \cref{sec:leak}.}
+No existing system jointly handles tight dense localization, few-shot multimodal recognition and Chinese root-cause explanation.
+
+\paragraph{Proposed approach.}
+{%
+HW1 proposed a progressive pipeline from \emph{where} (polygons) to \emph{what} (defect state) to \emph{why} (root cause), with a diffusion generator feeding the data-starved recognition stage.
+The implemented system (\cref{fig:overview}) keeps this order in three stages, locate, classify and explain, and is \emph{module-first}: every image is first cut into individual modules, and each module is then classified and, if anomalous, given a root cause. How each stage is realized differs from the proposal; \cref{tab:plan} contrasts plan and reality, and every change is backed by an experiment in \cref{sec:exp}.}
+
+\begin{table}[t]
+\centering
+\footnotesize
+
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabularx}{\linewidth}{@{}l >{\hsize=0.8\hsize}X >{\hsize=1.2\hsize}X@{}}
+\toprule
+Stage & HW1 plan & Implemented (reason)\nb{; final status} \\
+\midrule
+I & Mask R-CNN + corner head, SAM refinement & YOLO26-seg + scale-adaptive re-inference + polygon NMS (fast to iterate on one laptop; panel F1 .910)\nb{; final: YOLO26x-seg trained on Kaggle 2$\times$T4, panel .936} \\
+II & DINOv2 prototypes, focal loss, \eo--\ir attention & detector coverage, DINOv2 same-image context, training-free contrast; YOLO26-cls crop classifier under study\nb{; final: + template residual, DINOv2-B crack classifier, synthetic-site CNN} \\
+III & LoRA diffusion inpainting & procedural hotspots implemented and now the main hotspot source (F1 .251 $\to$ .388); palette augmentation did not transfer; diffusion is next (\cref{sec:future})\nb{; final: procedural pseudo-color \emph{sites} train the site classifier; diffusion rejected for $36{\times}60$-pixel thermal modules} \\
+IV & Qwen2-VL + RAG + MBR & cross-modal cause rules give F1$_\text{text}$ = 1.0; VLM planned for Private-set robustness (\cref{sec:future})\nb{; Qwen3-VL-4B zero-shot hotspot judge evaluated (AP .52), not adopted} \\
+Eval. & scene-level 5-fold CV & official 12 site groups, chosen by comparing three split protocols; official scorer re-implemented and unit-tested \\
+\bottomrule
+\end{tabularx}
+\caption{HW1 plan versus what is implemented at mid-term\nb{, and the final status (HW5)}.}
+\label{tab:plan}
+\end{table}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Method}
+\label{sec:method}
+
+{%
+\paragraph{Thermal normalization.}
+Our models are trained on grayscale \ir, so each pseudo-colored test image is mapped back before inference.
+An image is flagged as pseudo-colored when its colorfulness exceeds 10 (every training \ir image scores 0); for each candidate palette $\pi\in\{\textit{inferno},\textit{hot},\textit{gnuplot2}\}$ we build a nearest-color inverse look-up table on a quantized RGB cube and keep the palette with the smallest reconstruction error, so every pixel becomes its palette index $t\in[0,255]$. All 200 pseudo-colored test images are matched (\textit{inferno} 165, \textit{hot} 25, \textit{gnuplot2} 10).
+Unlike the baseline's luminance conversion ($0.299R+0.587G+0.114B$), the inverse is monotone in temperature by construction.
+After inversion the test foreground percentiles (p5/p50/p95 $=107/203/255$) are brighter and wider than training ($97/164/204$) and about 12\% of pixels saturate at 255 (\cref{fig:data}a), a domain gap that recurs throughout this report.}
+{\nbb In the final system the inverse look-up is replaced by the baseline's BT.601 luminance: the detectors respond better to it on the test images (S073, hotspot $+0.009$, panel $+0.004$), and the classifiers added below read the raw pseudo-color image directly.}
+
+\paragraph{Stage I: \hwthree{module localization}.}
+{%
+HW1 planned a Mask R-CNN~\cite{he2017mask} with a corner head. We instead fine-tune YOLO26 instance segmentation~\cite{jocher2023yolo} from COCO weights, which provides instance masks directly and lets us iterate quickly, first as a one-class ``module'' model and then with three classes; the current localizer is YOLO26s-seg (11M parameters) trained 30 epochs at $1024$ pixels on all training images.
+Each mask contour is simplified to a quadrilateral by progressively relaxing a Douglas--Peucker tolerance, falling back to the minimum-area rectangle.
+\emph{Scale-adaptive re-inference:} far arrays make modules too small for the detector, so after a first pass we measure the median module side $\tilde{\ell}$ and re-run on an image enlarged by $s=\ell^\star/\tilde{\ell}$, where $\ell^\star$ is the median training side at the inference resolution (127 px for \eo, 184 px for \ir at 768).
+\emph{Class-aware polygon NMS:} YOLO suppresses duplicates on boxes, not masks, leaving stacked or triangular polygons where masks merge; we drop a polygon whose overlap with a higher-scoring polygon of the same class exceeds half of the smaller area.
+Forcing every quadrilateral to a rectangle \emph{hurt} (perspective makes true modules trapezoids, \cref{tab:ablation}), so the shape is kept.
+Finally, all localizer outputs regardless of class become the module set $\mathcal{M}$, de-duplicated across classes.}
+
+{\nbb
+\paragraph{Final localizer.}
+The final localizer is YOLO26x-seg (70.5M parameters, the largest YOLO26), trained for 100 epochs at 1024 pixels on all training images on two Kaggle T4 GPUs (6.95 hours; \texttt{kaggle/pv\_train.ipynb}, resumable across 12-hour sessions).
+Three post-processing steps tighten the polygons.
+\emph{Corner blending:} besides the Douglas--Peucker quadrilateral we fit a straight line to each side of the mask contour (dropping 15\% near each corner) and intersect neighbors, which restores corners that the rounded mask cuts off; the final corner is $0.75\times$ line fit $+\,0.25\times$ Douglas--Peucker for \eo and grayscale \ir and the line fit alone for pseudo-colored \ir (official 4-fold panel F1 $0.9176\rightarrow0.9262$, all folds improve).
+\emph{Foreground fill:} the dataset blacks out everything outside the annotated modules, so every visible module is a ground truth; a foreground component that no polygon covers and that has the size and rectangularity of a module becomes a new module (155 on the test set).
+\emph{Crack geometry:} crack modules keep the quadrilaterals of the earlier YOLO26s model, which fit them better on the leaderboard (crack $0.837\rightarrow0.844$, S094).}
+
+\begin{figure*}[t]
+\centering
+\begin{minipage}[b]{0.56\textwidth}
+\centering
+\includegraphics[width=\linewidth]{figs/ir_domains.png}\\[-1pt]
+{\footnotesize(a) Training \ir (grayscale) \,|\, test \ir (pseudo-color) \,|\, test after palette inversion}\\[4pt]
+\includegraphics[width=0.78\linewidth]{figs/hotspot_types.png}\\[-1pt]
+{\footnotesize(b) Training hotspot crops. Rows: H1 near view (G04), H2 far view (G02), H3 mid view (G03), normal modules.}
+\end{minipage}\hfill
+\begin{minipage}[b]{0.41\textwidth}
+\centering
+\includegraphics[width=\linewidth]{figs/boxes_s052_s067.png}\\[-1pt]
+{\footnotesize(c) Same test image. Left: classes boxed by separate models (S052). Right: module-first (S067). Orange = hotspot.}
+\end{minipage}
+\caption{\hwthree{Data and outputs. (a) The test set adds pseudo-colored \ir whose brightest end saturates. (b) Hotspots differ by cause: irregular hot areas (board breakage), a small hot patch, or a hot one-third stripe (bypass diode). (c) Independent detectors produced hotspot boxes spanning two modules and stacked duplicates (35\% of test images had overlapping boxes); classifying a fixed module set removes both.}}
+\label{fig:data}
+\end{figure*}
+
+{\nbb
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figs/final_method.png}
+\caption{\nb{Final hotspot pipeline (HW5). (a) Synthetic pseudo-colored sites generated from normal training modules with site nuisances and IEC-style hot cells; they are the only training data of the site classifier. (b) Template removal on a test module: the pixel-wise median over the image's modules (template) contains the junction-box spots shared by every module, and the residual keeps only what is unique to this module. (c) Hotspot modules selected by the final system on a pseudo-colored test image.}}
+\label{fig:final}
+\end{figure*}}
+
+\paragraph{Stage II: \hwthree{per-module classification}.}
+{%
+Each module $m\in\mathcal{M}$ is labeled exactly once.
+\emph{Detector evidence.} A crack (\eo) or hotspot (\ir) prediction $b$ votes for the modules it covers, $\mathrm{cov}(b,m)=|b\cap m|/|m|\geq 0.5$; if it covers several modules the crack goes to the most covered one and the hotspot to the one with the strongest local contrast (below). Evidence that covers no module is discarded: an anomaly is an attribute of a module, and a missed module must be recovered by localization, not by keeping a misaligned box.
+Hotspot evidence is the union of a synthetic-data YOLO detector and a DINOv2 classifier, which is what our best submission (S067) uses; the contrast score below is being evaluated as a third source (S069--S072). Crack evidence comes from a three-class YOLO26n detector.
+\emph{Far-view crack suppression.} No training image of a distant array contains a crack, and on such test images every crack prediction proved false (\cref{sec:exp}); cracks are therefore not emitted when the zoom factor of Stage~I exceeds $s=2.5$.
+\emph{DINOv2 with same-image context.} Each module is rectified to $224\times224$ and embedded by frozen DINOv2-S~\cite{oquab2024dinov2}; because a hotspot means ``hotter than its neighbors'', the feature is $[z_k,\; z_k-\frac{1}{|\mathcal{M}_I|}\sum_{j\in\mathcal{M}_I}z_j]$ over the modules of the same image, classified by class-balanced logistic regression with a threshold chosen on out-of-fold predictions.
+\emph{Training-free contrast.} For module $k$ with pixel set $\Omega_k$ in the normalized \ir image,
+\begin{equation}
+c_k=\frac{q_{0.99}(\Omega_k)-\mu(\Omega_k)}{\operatorname{median}_{j\in\mathcal{M}_I}\big(q_{0.99}(\Omega_j)-\mu(\Omega_j)\big)},
+\label{eq:contrast}
+\end{equation}
+i.e. a localized bright region inside the module, relative to the other modules of the image. Ranking modules by $c_k$ puts the annotated hotspot first in 94.6\% of training images (mean brightness only 3.6\%), and the score needs no training, so it cannot memorize sites.
+\emph{Crop classifier.} The HW1 few-shot idea is now pursued as a YOLO26-cls model on module crops whose three channels encode raw intensity, intensity relative to the image's median module, and intensity relative to the module's own mean, so that a single-crop classifier still sees the same-image comparison. Imbalance (1.7\% hotspots) is handled by keeping all positives, ten hard negatives from the same image and random negatives up to 8:1, palette-simulated copies of positive images, and thresholds tuned on validation F1. The classifier is preliminary: trained without any far-view hotspot it reaches only F1 0.04 on the held-out far-view sites (\cref{tab:leak}).}
+
+{\nbb
+\paragraph{Template residual (final hotspot filter).}
+On the pseudo-colored test site every module shows the same small bright spots near its top edge, which the dot and contrast rules mistook for hotspots.
+Each module of an image is rectified to $48\times80$, its median is subtracted, and the pixel-wise median over all modules of the image forms a template $T$ (\cref{fig:final}b); the score is the peak of the smoothed residual,
+\begin{equation}
+t_k=\max\big(G_\sigma*(Z_k-T)\big)-\operatorname{median}\big(G_\sigma*(Z_k-T)\big),
+\label{eq:tmpl}
+\end{equation}
+so a spot repeated on every module cancels and only spots unique to module $k$ remain. Hotspots with $t_k<80$ are dropped on pseudo-colored images.
+The threshold was raised in three leaderboard steps (50, 65, 80), each removing a batch whose average credit we estimated from the score change as 0.00, 0.05 and 0.13 per prediction, all far below the break-even 0.26; hotspot F1 rose $0.445\rightarrow0.520$.
+
+\paragraph{Second-stage crack classifier.}
+Every \eo module is rectified to $224\times350$ and classified by DINOv2-Base~\cite{oquab2024dinov2} fine-tuned end to end (Kaggle T4, class-balanced sampling, flips and photometric jitter).
+On official folds it separates the near-view (G04) and dark-module (G07) cracks almost perfectly (AUC 0.997, 1.000) but not the white-module cracks of G01 when G01 is held out (0.16), because no other site shows that appearance; the final model is trained on all sites.
+On the test set it agrees with 40 of the 63 detector cracks (probability $\approx0.97$) and adds 10 modules of the same two appearances at probability $\geq0.9$.
+The 22 detector cracks it rejects sit under strong sun glare; the crack score (0.844 with about 31 Public predictions) implies that at least half of them are true, so they are kept.}
+
+\paragraph{Stage III: \hwthree{root cause from cross-modal rules}.}
+{%
+Grouping the training reasons by the state of the \emph{paired} image reveals that causes are almost determined by cross-modal context: a crack whose paired \ir image contains a hotspot is described as conductive damage (C1), otherwise as surface or impact damage (C2); a hotspot whose paired \eo image contains a crack is board breakage (H1), otherwise cell micro-cracks/electrical faults on large far arrays (H2) or bypass-diode conduction on smaller arrays (H3, fewer than 40 modules).
+We emit, per anomaly, the most frequent training sentence of its predicted category.
+Because the text score is a harmonic mean over categories, covering every category matters more than the exact wording: this rule moved F1$_\text{text}$ from 0.69 to 1.0 on the Public set.
+On the Public subset the matched causes appear to be C2, H2 and H3 only, so the C1 and H1 branches are supported by training statistics alone; this is a risk for the Private subset.
+Judging causes from pixels with a VLM, as proposed in HW1, is planned for exactly these cases and for those the rules cannot separate (\eg C2 surface vs.\ impact damage; \cref{sec:future}).}
+
+{%
+\paragraph{Data synthesis and augmentation.}
+Two generators that need no generative model are implemented.
+\emph{Procedural hotspots} paint Gaussian hot blobs of random size and intensity, together with hard negatives, onto normal \ir modules (about 2k instances); a second version also passes the images through palette round-trips.
+A three-class YOLO26n detector retrained on this enlarged set is the main hotspot source of our best submissions: on its own it reaches a Public hotspot F1 of 0.392 (S015), against 0.251 for the DINOv2 classifier (S013), and the union of the two, used since S014, gives 0.388 with more stable cause coverage.
+\emph{Palette augmentation} renders training \ir through test-like palettes (brightness raised, slope 1.4--1.9, saturating at the top) and maps it back to gray; it improved offline scores but made the detector almost stop predicting hotspots on pseudo-colored test images (13 instead of 661), so it was withdrawn (\cref{tab:neg}).
+Synthesis therefore helps when the synthetic appearance resembles the test images, which guides the diffusion-based generator planned in \cref{sec:future}.}
+
+{\nbb
+\paragraph{Synthetic pseudo-color sites (final data generation).}
+Trained hotspot classifiers memorize sites because the 444 training hotspots come from only about five to eight physical modules (near-duplicate frames), and the pseudo-colored test site appears in no training image.
+We therefore generate whole \emph{sites} instead of single defects (\cref{fig:final}a).
+Normal training \ir modules of one site are resized to a random width of 28--60 pixels and tiled into tables with dark seams and black gaps; each image receives a brightness level, a left-to-right temperature gradient per table and per-module offsets.
+Site nuisances act as hard negatives: junction-box spots at the same position on every module, soft reflections spanning several modules, small soiling specks, uniformly warm modules and edge gradients.
+Hotspots follow the cell-level temperature steps of IEC TS 62446-3~\cite{iec62446-3}: one hot cell, two to four adjacent cells, a sharp spot (also at edges and corners) and a warm one-third stripe (bypass diode).
+The image is then contrast-stretched with saturation, mapped through a random palette (\textit{inferno}, \textit{hot}, \textit{gnuplot2}), JPEG-compressed, and the module boxes are jittered by 1.5 pixels to mimic detector boxes.
+Four thousand images give 193k modules (6\% hot); no hotspot annotation and no test image is used.
+We chose procedural generation over latent diffusion~\cite{hu2024anomalydiffusion}: a $36\times60$-pixel module shrinks to about $5\times8$ latent cells under an 8$\times$ VAE, which erases cell-level spots, and few-shot diffusion would copy the appearance of the few hot modules we have.
+
+\paragraph{Site classifier.}
+Its input has two channels per module, the rectified module and its template residual (\cref{eq:tmpl}), both scaled by a robust per-image spread, so the same function serves synthetic and real images.
+A small residual CNN (1.2M parameters; global average and max pooling, since a hotspot is local) is trained for six epochs on a laptop GPU (28 minutes).
+On the pseudo-colored test images the final system drops hotspots with probability below 0.2 (209 modules) and adds modules above 0.7 (293 modules).
+
+\paragraph{Zero-shot VLM judge (evaluated).}
+For the competition's vision-language theme we asked Qwen3-VL-4B-Instruct~\cite{bai2025qwen3vl} about every candidate module, showing its $3\times3$ neighborhood with the module outlined in green and asking whether it has a localized hot spot that is not a repeated junction-box spot, a reflection or uniform warming; the score is the probability of ``Yes'' at the last position.}
+
+{%
+\paragraph{Reproducibility.}
+The official scorer is re-implemented line by line (the kit's worked examples are unit tests), and offline validation and submissions share one post-processing module.
+Every submission is generated by a single command from a versioned \emph{recipe} (weights with SHA-256, thresholds, sources) and can be rebuilt bit-for-bit, which the Private-phase code review requires.
+A local dataset viewer that overlays annotations, causes and predictions was decisive for spotting the misaligned boxes of \cref{fig:data}c.}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{\hwthree{Experiments}}
+\label{sec:exp}
+
+{%
+\paragraph{Setup.}
+Hardware: one Apple M5 laptop (24\,GB unified memory, MPS backend). Software: Python 3.13, PyTorch 2.10, Ultralytics 8.4.174, scikit-learn 1.8, \texttt{bert-base-chinese} for BERTScore; detectors and the main pipeline run in separate pinned environments so that results are reproducible bit-for-bit.
+Data: the official 1,046 training pairs and 696 test pairs. Detectors: YOLO26n-seg at 768 pixels (10--12 epochs) and YOLO26s-seg at 1024 pixels (30 epochs, batch 2, cosine schedule, about 25\,GB peak memory, 4.5 hours; \cref{tab:models}).
+Validation: the organizers' 12 site groups merged into 4 folds (near-view cracks and hotspots G04; far-view G02,06,08,09,12; mid-view G01,03; others), scored by our re-implementation of the official metric, plus palette-simulated copies of the validation \ir images.
+Leaderboard: three Public submissions per day; each submission changes one variable and answers one question.}
+{\nbb Since the mid-term the large models are trained on Kaggle (two NVIDIA T4, 16\,GB each, 12-hour sessions, 30 GPU hours per week): one GPU trains the localizer while the other trains the classifiers. The site classifier and the VLM run on the laptop.}
+
+\begin{table}[t]
+\centering
+\footnotesize
+
+\setlength{\tabcolsep}{2.2pt}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lrrll@{}}
+\toprule
+Model & Params & Input & Role & Best use \\
+\midrule
+YOLO26n-seg & 3.1M & 768 & modules, cracks & cracks .844 \\
+YOLO26s-seg & 11.4M & 1024 & module set & panels .910 \\
+YOLO26n-seg (synthetic) & 3.1M & 768 & hotspot evidence & hot .388 (union) \\
+DINOv2-S + LR & 22M & 224 & hotspot evidence & held-out .35 \\
+YOLO26s-cls & 6.7M & 224 & crop classifier & under study \\
+\nb{YOLO26x-seg (Kaggle)} & \nb{70.5M} & \nb{1024} & \nb{module set} & \nb{panels .936} \\
+\nb{DINOv2-B (fine-tuned)} & \nb{86M} & \nb{224$\times$350} & \nb{crack classifier} & \nb{G04 AUC .997} \\
+\nb{site CNN (synthetic)} & \nb{1.2M} & \nb{48$\times$80} & \nb{hotspot classifier} & \nb{pooled AP .878} \\
+\nb{DINOv2-L (external IR)} & \nb{304M} & \nb{126$\times$210} & \nb{hotspot classifier} & \nb{rejected} \\
+\nb{Qwen3-VL-4B (zero-shot)} & \nb{4B} & \nb{crop} & \nb{hotspot judge} & \nb{rejected} \\
+Baseline PRB-FPN & 61.3M & 1280 & official detector & hot .217 \\
+\quad + Qwen2.5-0.5B & 0.5B & text & official reasons & total .652 \\
+\bottomrule
+\end{tabular}}
+\caption{Models trained or evaluated so far. Larger detectors helped panels but not hotspots (YOLO26s at epoch 10: hotspot .142), which is why Stage~II classifies modules separately.\nb{ Blue rows were added after the mid-term.}}
+\label{tab:models}
+\end{table}
+
+\begin{figure}[t]
+\centering
+
+\begin{tikzpicture}
+\begin{axis}[
+  width=\linewidth, height=4.3cm,
+  xmin=0.5, xmax=18.5, ymin=0.05, ymax=0.98,
+  xtick={1,...,18},
+  xticklabels={S001,S006,S011,S013,S016,S022,S027,S032,S036,S043,S052,S067,S073,S077,S083,S088,S092,S095},
+  xticklabel style={rotate=55, anchor=east, font=\tiny},
+  ytick={0.2,0.4,0.6,0.8}, tick label style={font=\tiny},
+  ylabel={Public score $S$}, label style={font=\scriptsize},
+  grid=major, grid style={gray!20},
+  legend style={font=\tiny, at={(0.98,0.03)}, anchor=south east, inner sep=1pt}]
+  \addplot[mark=*, blue, thick] coordinates {(1,0.1382) (2,0.4130) (3,0.4440) (4,0.4607) (5,0.5191) (6,0.5185) (7,0.7027) (8,0.7405) (9,0.7948) (10,0.7955) (11,0.7983) (12,0.8044)};
+  \addplot[dashed, gray] coordinates {(0.5,0.6523) (18.5,0.6523)};
+  \addplot[dotted, red, thick] coordinates {(0.5,0.9451) (18.5,0.9451)};
+  \addplot[mark=square*, blue!60!cyan, thick] coordinates {(12,0.8044) (13,0.8085) (14,0.8154) (15,0.8157) (16,0.8227) (17,0.8285) (18,0.8351)};
+  \legend{ours (mid-term), official baseline, \nb{best Public score (Nov.~26)}, \nb{ours (after mid-term)}}
+  \node[font=\tiny, anchor=west] at (axis cs:1.15,0.14) {classic CV};
+  \node[font=\tiny, anchor=south] at (axis cs:2.2,0.47) {YOLO modules};
+  \node[font=\tiny, anchor=north west] at (axis cs:7.05,0.635) {far-view cracks};
+  \node[font=\tiny, anchor=east] at (axis cs:8.9,0.83) {cause rules};
+  \node[font=\tiny, anchor=north] at (axis cs:11.7,0.785) {module-first};
+  \node[font=\tiny, anchor=north, text=blue] at (axis cs:16.5,0.80) {template residual};
+\end{axis}
+\end{tikzpicture}
+\caption{Public-score milestones (\nb{18 of the 81} scored submissions).}
+\label{fig:lb}
+\end{figure}
+
+{%
+\paragraph{Leaderboard progression.}
+\Cref{fig:lb,tab:milestones} trace the main steps.
+A classical pipeline (thresholded segmentation, grid counting, corner refinement, gradient-boosted classifiers) scored 0.86 offline under our early reconstruction of the metric with image-level folds, but only 0.138 on the test set: the test views differ from training and both anomaly classes scored zero.
+Replacing segmentation by YOLO and classification by DINOv2 gave 0.413.
+The largest single jump came from analysis rather than modeling: two complementary submissions (S027 near/mid views only, S028 far views only, crack F1 0 for the latter) showed that every crack predicted on a distant array was false, matching the absence of far-view cracks in training; suppressing cracks when the zoom factor $s>2.5$ raised the crack F1 from 0.074 to 0.842 (S027).
+Cross-modal cause rules then reached F1$_\text{text}=1.0$ (S036), and the larger YOLO26s-1024 localizer improved panels to 0.906 (S052).
+Finally, re-organizing the pipeline as module-first (S067) improved all three classes.}
+
+\begin{table}[t]
+\centering
+\footnotesize
+
+\setlength{\tabcolsep}{2.6pt}
+\begin{tabular}{@{}llccccc@{}}
+\toprule
+ID & Change & crack & hot & panel & text & $S$ \\
+\midrule
+S001 & classic CV & .000 & .000 & .592 & .000 & .138 \\
+S006 & YOLO modules+DINOv2 & .066 & .144 & .796 & .595 & .413 \\
+S013 & 3-class YOLO, zoom & .074 & .251 & .873 & .604 & .461 \\
+S016 & hotspot union, sentence & .074 & .388 & .872 & .693 & .519 \\
+S027 & no far-view cracks & .842 & .388 & .891 & .693 & .703 \\
+S036 & cause rules & .842 & .388 & .891 & 1.00 & .795 \\
+S052 & YOLO26s-1024 panels & .842 & .388 & .906 & 1.00 & .798 \\
+S067 & module-first & .844 & .408 & .910 & 1.00 & .804 \\
+\nb{S073} & \nb{BT.601 normalization} & \nb{.844} & \nb{.422} & \nb{.914} & \nb{1.00} & \nb{.809} \\
+\nb{S077} & \nb{white-dot gate} & \nb{.844} & \nb{.445} & \nb{.920} & \nb{1.00} & \nb{.815} \\
+\nb{S083} & \nb{corner blending} & \nb{.844} & \nb{.445} & \nb{.922} & \nb{1.00} & \nb{.816} \\
+\nb{S088} & \nb{template residual $\geq$50} & \nb{.844} & \nb{.473} & \nb{.923} & \nb{1.00} & \nb{.823} \\
+\nb{S092} & \nb{+ fill, residual $\geq$65} & \nb{.844} & \nb{.495} & \nb{.926} & \nb{1.00} & \nb{.828} \\
+\nb{S093} & \nb{YOLO26x-seg (Kaggle)} & \nb{.837} & \nb{.504} & \nb{.935} & \nb{1.00} & \nb{.831} \\
+\nb{S094} & \nb{old crack quads} & \nb{\textbf{.844}} & \nb{.504} & \nb{.935} & \nb{1.00} & \nb{.833} \\
+\nb{S095} & \nb{residual $\geq$80} & \nb{.837} & \nb{\textbf{.520}} & \nb{\textbf{.936}} & \nb{1.00} & \nb{\textbf{.835}} \\
+\midrule
+\multicolumn{6}{@{}l}{official baseline} & .652 \\
+\bottomrule
+\end{tabular}
+\caption{Milestones: per-class $\mathrm{F1}_{\mathrm{TIoU}}$, text score and Public score\nb{; blue rows after the mid-term. S094 and S095 change different classes and are combined in the final system}.}
+\label{tab:milestones}
+\end{table}
+
+\begin{table}[t]
+\centering
+\footnotesize
+
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Box post-processing (12 validation sets) & panel & crack & hot \\
+\midrule
+none & .8932 & .330 & .238 \\
+force minimum-area rectangle & .8871 & .329 & .232 \\
+rectangle + class-agnostic NMS & .8914 & .313 & .233 \\
+\quad + drop size outliers & .8837 & .313 & .233 \\
+class-agnostic NMS, keep quads & .8976 & .313 & .238 \\
+\textbf{class-aware NMS, keep quads} & \textbf{.8978} & \textbf{.331} & .238 \\
+\bottomrule
+\end{tabular}
+\caption{\hwthree{Ablation of polygon post-processing, offline (official scorer). Class-aware NMS improves or ties on all 12 validation sets; rectangles hurt because annotated modules are perspective trapezoids.}}
+\label{tab:ablation}
+\end{table}
+
+{%
+\paragraph{Module-first versus independent boxes.}
+In S052 the three classes were boxed by different models; 35\% of test images contained overlapping boxes, versus 22 of 2,092 annotated training images, and 27\% of hotspot boxes exceeded 1.4 times the module area (40\% of the synthetic-data detector's boxes), i.e.\ spanned two modules (\cref{fig:data}c).
+Using one module set and labeling each module once (S067) more than halved the images with overlaps (493 to 200) and raised panel, crack and hotspot scores together (+0.006 overall).}
+
+{%
+\paragraph{Choosing a validation protocol that predicts the leaderboard.}
+\label{sec:leak}
+Drone footage is recorded as continuous sequences, so neighboring frames are near-duplicates and a validation split must keep them apart.
+We compared three protocols on the same annotated modules with a DINOv2 hotspot classifier: a random image-level split, as used by the official baseline, gives F1 0.97; folds built by clustering visually similar frames (similarity threshold 0.90) give 0.80--1.00; and holding out whole sites with the organizers' 12 groups gives 0.351 on the far-view sites (\cref{tab:leak}).
+Only the last agrees with the Public hotspot score (0.388).
+The reason is that a long sequence drifts gradually: the far-view site G02 contributes 190 consecutive frames of one location whose ends no longer look alike, so similarity clustering divides it into several clusters that land on both sides of the split.
+We therefore select all models and thresholds on site-level folds.}
+
+\begin{table}[t]
+\centering
+\footnotesize
+
+\setlength{\tabcolsep}{2.4pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Hotspot F1 per module & clustered & G04 near & G02 far & G01/03 mid \\
+\midrule
+3-class YOLO (same fold) & -- & .000 & $\approx$.000 & .000 \\
+YOLO26s-cls crops & -- & -- & .043 / .047 & -- \\
+DINOv2 + context + LR & \textbf{1.000} & .674 & .351 & .177 \\
+contrast \cref{eq:contrast} (no training) & .858 & .972 & .911 & .833 \\
+\quad on palette-simulated \ir & -- & .030 & .577 & .131 \\
+\bottomrule
+\end{tabular}
+\caption{\hwthree{Module-level hotspot F1 on held-out folds (annotated module boxes). ``Clustered'' is a similarity-clustered fold, the other columns hold out whole sites. Clustered folds overestimate; trained models collapse on unseen sites because far-view hotspots exist at a single site; the training-free contrast generalizes on grayscale \ir but degrades under palette saturation. For the crop classifier: original / palette-simulated.}}
+\label{tab:leak}
+\end{table}
+
+{%
+\paragraph{Probing the hidden test structure.}
+Some facts can be measured with one submission each.
+Sending hotspots only for grayscale \ir (S030) or only for pseudo-colored \ir (S031) gave hotspot F1 0.014 versus 0.388, yet \emph{both} had text score zero: Public hotspots lie almost entirely on pseudo-colored images, but each image type carries a cause category the other lacks, so grayscale hotspots must be kept for coverage.
+Sending \emph{every} pseudo-colored module as a hotspot (S057; about $N\!\approx\!8{,}066$ predictions fall in the Public subset if it covers half of the test images) gave $F\!=\!0.109$; with $F=2\Sigma s/(N+G)$ and an average credit of 0.80--0.90 per matched module, and assuming that nearly every hotspot lies on a predicted module, the Public set holds $G\approx520$--$590$ hotspots, i.e.\ more than five per pseudo-colored image, against at most two per training image. Re-scoring earlier submissions with $G\approx550$, the contrast rule (S069) earns 0.56 per prediction versus 0.35 for detector evidence (S067) but recalls only 15\%, because its threshold reflected the training statistics. Since the localizer already finds modules well (panel F1 0.91), the bottleneck is choosing which modules are hot, not finding them.}
+
+{\nbb
+\paragraph{Does the site classifier generalize across sites?}
+Trained hotspot models had collapsed on unseen sites (\cref{tab:leak}), and the template residual ranks well inside a site but its threshold is not comparable across sites.
+\Cref{tab:site} scores every annotated training \ir module, none of which the site classifier has seen with a label.
+Within the hotspot sites both scores rank almost perfectly, but pooled over all twelve sites the site classifier's AP is 0.878 against 0.200, and at a threshold that keeps 90\% of the hotspots it raises 76 false alarms on the eight hotspot-free sites instead of 802.
+Because the generator also draws \emph{normal} modules from the hotspot sites, we repeated the experiment with sites G01--G04 excluded from generation (``strict''): pooled AP falls to 0.521 but stays 2.6 times higher than the residual, with 40 false alarms. Since the pseudo-colored test site is not in the generator either, we regard the strict number as the realistic one.
+
+\paragraph{The VLM judge.}
+On 4,201 neighborhood crops of training \ir (432 hotspots, rendered with the \textit{inferno} palette like the test images) Qwen3-VL-4B reaches AUC 0.99 on the near-view sites G01 and G04 but only 0.80 on the far-view site G02, and a pooled AP of 0.518 with 548 false alarms on 862 crops of hotspot-free sites (\cref{tab:site}).
+Multiplying it with the site classifier lowers the pooled AP from 0.947 to 0.883 on these crops, and among the modules the site classifier already accepts it separates hotspots only with AUC 0.73. The VLM is therefore not used, in line with ThermEval~\cite{shrivastava2026thermeval}, which finds that current VLMs reason poorly about thermal imagery and depend on the colormap.
+
+\paragraph{Second-stage classifiers trained on Kaggle.}
+\Cref{tab:cls} summarizes the two fine-tuned classifiers. The crack classifier works on the sites whose crack appearance it has seen; the external-data hotspot classifier, DINOv2-L trained on 20k aerial \ir module crops of InfraredSolarModules~\cite{raptormaps2020ism} (positive: cell, multi-cell, hot spot, diode and cracking; negative: normal, shadowing, vegetation, soiling and offline, i.e.\ uniformly warm), reaches AUC 0.979 on its own held-out data but only 0.55--0.61 on our two main hotspot sites, so external thermal data did not transfer.
+
+\paragraph{Final system.}
+The final entry for the Private phase, S100, combines the best confirmed choices: the YOLO26x-seg module set with corner blending and foreground fill, cracks from the detector plus the DINOv2 crack classifier, and hotspots from the detector union filtered by contrast, white dots and the template residual, then pruned and extended by the site classifier. It is rebuilt bit-for-bit from its recipe; its official score will come from the Private evaluation (12/01--12/04).}
+
+\begin{table}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{2.2pt}
+\nb{%
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Score on real training \ir & G02 & G04 & pooled AP & \multicolumn{2}{c}{false alarms} \\
+\midrule
+\multicolumn{6}{@{}l}{\emph{all 30k annotated modules}} \\
+template residual \cref{eq:tmpl} & 1.000 & .880 & .200 & 802 & /5696 \\
+site classifier & .998 & .999 & \textbf{.878} & \textbf{76} & /5696 \\
+site classifier (strict) & .994 & .956 & .521 & 40 & /5696 \\
+\midrule
+\multicolumn{6}{@{}l}{\emph{4,201 neighborhood crops}} \\
+template residual & 1.000 & .949 & .583 & 386 & /862 \\
+site classifier & .989 & .999 & \textbf{.947} & \textbf{37} & /862 \\
+Qwen3-VL-4B zero-shot & .796 & .990 & .518 & 548 & /862 \\
+site $\times$ VLM & -- & -- & .883 & 76 & /862 \\
+\bottomrule
+\end{tabular}}
+\caption{\nb{Hotspot scores on real training \ir that no model saw with a label: AUC on the two main hotspot sites, AP pooled over all 12 sites, and false alarms on hotspot-free sites at the threshold keeping 90\% of hotspots. ``Strict'' excludes the hotspot sites G01--G04 from data generation.}}
+\label{tab:site}
+\end{table}
+
+\begin{table}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{2.6pt}
+\nb{%
+\begin{tabular}{@{}llcc@{}}
+\toprule
+Classifier & Held-out set & AUC & AP \\
+\midrule
+crack, DINOv2-B & G04 near view (310 cracks) & .997 & .966 \\
+ & G07 dark modules (8) & 1.000 & 1.000 \\
+ & G01 white modules (34) & .160 & .007 \\
+hotspot, DINOv2-L & InfraredSolarModules (10\%) & .979 & .962 \\
+\quad (external data) & our G04 / G02 & .607 / .554 & .388 / .012 \\
+\bottomrule
+\end{tabular}}
+\caption{\nb{Classifiers fine-tuned on Kaggle, evaluated on held-out official folds (crack) or on our training \ir after training on external data only (hotspot).}}
+\label{tab:cls}
+\end{table}
+
+{%
+\paragraph{Status of the HW1 experiment plan.}
+\Cref{tab:hw1plan} revisits the five experiments planned in HW1. E1 and E5 are complete, E2 and E4 are partly done, and E3, the few-shot curve, is the next experiment: the number of real hotspots used for training will be limited to $K\in\{5,10,20,50,\text{all}\}$ on site-level folds, comparing a DINOv2 linear probe, prototypes and the crop classifier, each with and without procedural and diffusion-generated samples.}
+
+\begin{table}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{2.4pt}
+\begin{tabularx}{\linewidth}{@{}l >{\hsize=0.85\hsize}X >{\hsize=1.15\hsize}X@{}}
+\toprule
+ & Compared variants (HW1) & \hwthree{Status at mid-term} \\
+\midrule
+E1 & box / mask / mask + corners (+SAM) & \hwthree{done: mask quadrilaterals + class-aware NMS best, rectangles worse (\cref{tab:ablation}); SAM pending}\nb{; final: line-fit corner blending (+.009 offline), YOLO26x-seg} \\
+E2 & CE / focal / proto / + \eo--\ir fusion & \hwthree{partly: four classifiers compared on held-out sites (\cref{tab:leak}); focal, prototypes, fusion pending}\nb{; final: fine-tuned DINOv2 crack classifier, site classifier (\cref{tab:site,tab:cls})} \\
+E3 & none / GAN~\cite{duan2023few} / diffusion / + filter & \hwthree{next: $K$-shot curve with procedural and diffusion samples}\nb{; final: site-level procedural generation replaces real hotspots entirely ($K{=}0$), diffusion rejected} \\
+E4 & NN / zero-shot / LoRA / RAG+MBR & \hwthree{rules reach F1$_\text{text}$ = 1.0 on Public; VLM variants pending}\nb{; zero-shot VLM judge evaluated for hotspots (\cref{tab:site})} \\
+E5 & full pipeline vs.\ baseline & \nb{done: 0.8351 vs.\ 0.6523 (Public)} \\
+\bottomrule
+\end{tabularx}
+\caption{The HW1 experiment plan and its status at mid-term\nb{ and at the final report}.}
+\label{tab:hw1plan}
+\end{table}
+
+\begin{table}[t]
+\centering
+\footnotesize
+
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabularx}{\linewidth}{@{}>{\hsize=0.9\hsize}X >{\hsize=1.1\hsize}X@{}}
+\toprule
+Direction & Outcome \\
+\midrule
+classical CV pipeline & 0.86 offline, 0.138 on test (S001) \\
+local-blob score on inverted \ir & hotspot .27 alone (S040, S041): saturation erases contrast \\
+white-dot rule on raw pseudo-color & hotspot .26--.36 (S054--S056): visible dots $\neq$ labels \\
+palette augmentation for detectors & offline gain, but only 13 test hotspots predicted (661 without; S039 withdrawn) \\
+larger detector for hotspots & YOLO26s epoch 10: .142, text 0 (S049) \\
+official baseline detector as source & hotspot .217 (S047); panel .890 (S048) \\
+trained classifiers across sites & .04--.35 on held-out sites (\cref{tab:leak}) \\
+\nb{whole-module warmth (mean $z$, top 6)} & \nb{hotspot .153 (S087): hotspots are local, not uniform} \\
+\nb{edge spots as junction boxes} & \nb{removed modules were true hotspots (S086)} \\
+\nb{one module per shared seam spot} & \nb{removed 40 were true hotspots (S089)} \\
+\nb{snapping shared edges to the seam} & \nb{panel $-.001$ on all 4 folds} \\
+\nb{external-IR pretrained classifier} & \nb{AUC .55--.61 on our sites (\cref{tab:cls})} \\
+\nb{zero-shot VLM judge} & \nb{pooled AP .518, lowers the site classifier (\cref{tab:site})} \\
+\nb{RF-DETR-Seg 2XL localizer} & \nb{dropped: fixed 768 input needs tiling; panels only} \\
+\bottomrule
+\end{tabularx}
+\caption{\hwthree{Negative results (all recorded; each was tested on the leaderboard, on the test predictions, or on official folds).}}
+\label{tab:neg}
+\end{table}
+
+\section{\hwthree{Future Work}}
+\label{sec:future}
+
+{\nbb
+\paragraph{What happened to the mid-term plans.}
+Combining the contrast score with detector evidence (near-term item i) led to the white-dot gate and then to the template residual, the largest hotspot gain since the mid-term. The crop-classifier idea (item ii) became the site classifier, trained on generated sites rather than on real hotspots. Larger localizers were trained on Kaggle (YOLO26x-seg adopted, RF-DETR dropped). Diffusion inpainting was replaced by procedural site generation for the reasons in \cref{sec:method}, and the VLM was tested as a hotspot judge rather than as a reason writer, since the cause rules already give F1$_\text{text}=1.0$. Self-training on test images was ruled out, because the rules restrict the use of test data and a code review follows the Private phase.
+
+\paragraph{Toward the Private phase and the final presentation.}
+(i)~Re-rank hotspots on pseudo-colored images by the site classifier alone, with the per-image number of hotspots (about five) as a prior.
+(ii)~Generate sites with more palettes, module sizes and nuisance types, and fine-tune the VLM on generated sites before using it as a second opinion.
+(iii)~Keep cause coverage on the Private subset by checking that every cause category has predictions.
+The plans below are kept from the mid-term for reference.}
+
+{%
+\paragraph{Near term.}
+(i)~Combine the contrast score with detector evidence at the module level; submissions S070--S072 test intersection, union and replacement.
+(ii)~Train the YOLO26-cls crop classifier with palette, resolution-degradation and box-jitter augmentation, copy-paste of real hotspots across sites~\cite{ghiasi2021copypaste} and procedural patterns of the three hotspot types of \cref{fig:data}b, and adopt it only if it beats the training-free score on palette-simulated site-level folds.
+(iii)~Address the 1.7\% positive rate with a class-weighted or focal loss~\cite{lin2017focal} and site-balanced sampling, and choose thresholds for the test structure (more than five hotspots per pseudo-colored image) rather than the training one.}
+
+\paragraph{Few-shot recognition \hwthree{(HW1 Stage II, continued)}.}
+Each polygon $P_k$ is rectified by a homography into a canonical $224\times224$ crop $x_k$ with a thin context ring.
+A frozen DINOv2 ViT-B~\cite{oquab2024dinov2} with a light adapter $h_\theta$ yields $z_k=h_\theta(\phi(x_k))$.
+Because the two images are not registered, cross-modal evidence is injected at the scene level: $\tilde z_k = z_k + \mathrm{Attn}(z_k, G^{\bar m})$, where $G^{\bar m}$ are patch tokens of the \emph{other} modality's image.
+Classification uses prototypes~\cite{snell2017prototypical}, $p(c\mid x_k)=\operatorname{softmax}_c\!\big(-\lVert\tilde z_k-\mu_c\rVert^2/\tau\big)$, with $\mu_c$ the mean support embedding of class $c$.
+We train with $N$-way $K$-shot episodes plus a focal loss~\cite{lin2017focal} over all crops to counter the 1:70 imbalance, and append a PatchCore~\cite{roth2022towards} anomaly score against a memory bank of normal modules to catch unseen defect types.
+{%
+We will additionally compare stronger backbones (DINOv2-L/g~\cite{oquab2024dinov2}, EVA-02~\cite{fang2024eva02}, SigLIP~\cite{zhai2023siglip}) fine-tuned with LoRA~\cite{hu2022lora}, add zero-shot anomaly scores from mutual scoring among the modules of an image~\cite{li2024musc}, and fuse modalities explicitly by registering \ir to \eo with a homography estimated from the module grid, so that a crack and a hotspot on the same module corroborate each other (causes C1 and H1). These variants are evaluated by the $K$-shot curve (E3).}
+
+\paragraph{Diffusion-based data generation \hwthree{(HW1 Stage III)}.}
+For each modality we fine-tune a Stable Diffusion inpainting model~\cite{rombach2022high} with LoRA~\cite{hu2022lora} on the real defect crops.
+To synthesize, we take a normal crop $x_n$ from Stage~I, sample a defect mask $M$ inside it from a learned mask prior~\cite{hu2024anomalydiffusion}, and inpaint $x_s=\mathcal{G}(x_n, M, \text{prompt}, E(x_n))$, where a ControlNet~\cite{zhang2023adding} on the edge map $E(x_n)$ preserves frame and cell-grid geometry.
+Pasting $x_s$ back yields a free label: polygon from the host module, class from the prompt, and a real reason of that class for Stage~IV.
+A sample is kept only if the real-data Stage~II classifier assigns $p(c\mid x_s)\in[\alpha,\beta]$ (realistic but not redundant) and its LPIPS distance to the nearest real defect exceeds $\delta$ (diverse).
+Training is \emph{progressive}: over rounds $t=1,\dots,T$ the synthetic-to-real ratio $\rho_t$ grows (\eg $0.25\!\rightarrow\!1$) and the filter is refreshed.
+{%
+Guided by our negative results, the generator will target what the test set actually contains: the three hotspot appearances of \cref{fig:data}b (irregular hot area, small hot patch, one-third hot stripe) and fine cracks, inpainted with SDXL~\cite{podell2024sdxl} and ControlNet~\cite{zhang2023adding}, then rendered through the test palettes with saturation so that synthetic and test \ir share the same appearance.}
+
+\paragraph{Vision-language root causes \hwthree{(HW1 Stage IV)}.}
+We fine-tune Qwen2-VL-7B~\cite{wang2024qwen2vl} with LoRA.
+The prompt holds the anomalous crop, its scene context, the other modality's image, the predicted class and confidence, and the $k{=}5$ reference reasons whose crops are nearest in DINOv2 space (keeping the annotation style); training uses token cross-entropy on real and filtered synthetic pairs.
+At inference we sample a candidate set $\mathcal{C}$ and apply minimum-Bayes-risk decoding with BERTScore as the utility, $r^{*}=\arg\max_{r\in\mathcal{C}}\sum_{r'\in\mathcal{C}}\mathrm{BS}(r,r')$, directly targeting $\mathrm{F1}_{\mathrm{text}}$ in \cref{eq:score}.
+{%
+Since the text score is a harmonic mean over cause categories, the VLM (now Qwen2.5-VL~\cite{bai2025qwen25vl}) will first predict a distribution over the cause categories from the module crop, its scene and the paired-modality image, and MBR then selects the sentence with the highest expected official score. Reinforcement fine-tuning with GRPO~\cite{shao2024deepseekmath}, rewarding category correctness and BERTScore, is a further option. This targets cases the rules cannot separate and protects category coverage on the Private set.}
+
+{%
+\paragraph{Localization at scale.}
+Larger segmentation models (YOLO26x-seg, the RF-DETR detection transformer~\cite{rfdetr2025}) at higher resolution, weighted boxes fusion~\cite{solovyev2021wbf} over folds and models, multi-scale test-time augmentation, slicing-aided inference for far arrays~\cite{akyon2022sahi}, SAM refinement of module outlines~\cite{kirillov2023segment}, and a grid prior that recovers modules the detector misses inside regular arrays.
+
+\paragraph{Semi-supervision and validation.}
+If the competition rules allow it, teacher--student self-training on confident test modules~\cite{sohn2020fixmatch} would adapt the classifier to pseudo-colored images directly. We will also hold out the training sites least similar to the test set as an extra check of generalization before choosing the final Private submission.}
+
+{%
+\section{Limitations}
+All leaderboard numbers come from the Public subset, whose images are undisclosed and may differ from the Private subset in the mix of sites and causes.
+The C1 and H1 branches of the cause rules have not been exercised by the leaderboard.
+Our palette simulation does not reproduce the test images exactly, so gains on simulated \ir may not transfer, as the palette augmentation showed.
+Finally, the test-set structure in \cref{sec:exp} (number of hotspots) is inferred from probe submissions under stated assumptions rather than observed.
+{\nbb The site classifier is validated on grayscale training \ir with annotated module boxes, while the test images are pseudo-colored and use predicted boxes; its strict cross-site AP (0.52) is the more reliable estimate. The VLM evaluation covers the labeled training crops only (the run stopped for lack of memory before the test crops), which suffices for the decision but leaves its test behavior unmeasured. The final entry S100 has not yet been scored by the organizers.}
+
+\section{Conclusion}
+{\nbb The final module-first pipeline scores 0.8351 Public (baseline 0.6523) and is reproducible from a recipe; text is saturated, panels reach 0.936 and cracks 0.844.
+The hotspot F1 rose from 0.41 to 0.52, mostly by removing repeated bright spots with the template residual. The main lesson of the project is that, with hotspots from only a handful of physical modules, the decisive step was not a larger model but data generation at the level of whole \emph{sites}: a 1.2M-parameter CNN trained only on generated sites is the first hotspot score that transfers across sites, whereas a 70M-parameter detector, an externally pretrained DINOv2-L and a 4B-parameter VLM did not.}
+
+{
+    \footnotesize
+    \setlength{\bibsep}{0pt plus 0.3ex}
+    \bibliographystyle{ieeenat_fullname}
+    \bibliography{refs}
+}
+
+\end{document}

@@ -1,0 +1,171 @@
+% HW5 demo video slides. Compile: latexmk -xelatex slides.tex
+\documentclass[aspectratio=169,11pt]{beamer}
+\usepackage{xeCJK}
+\setsansfont{texgyreheros}[Extension=.otf, UprightFont=*-regular, BoldFont=*-bold, ItalicFont=*-italic, BoldItalicFont=*-bolditalic]
+\setmainfont{texgyretermes}[Extension=.otf, UprightFont=*-regular, BoldFont=*-bold, ItalicFont=*-italic, BoldItalicFont=*-bolditalic]
+\setCJKsansfont{PingFang TC}
+\setCJKmainfont{PingFang TC}
+\usepackage{booktabs}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+
+% ---- minimal academic theme ----
+\definecolor{ink}{RGB}{25,25,25}
+\definecolor{navy}{RGB}{20,45,95}
+\definecolor{mute}{RGB}{110,110,110}
+\definecolor{accent}{RGB}{170,40,40}
+\setbeamertemplate{navigation symbols}{}
+\setbeamercolor{normal text}{fg=ink}
+\setbeamercolor{frametitle}{fg=navy}
+\setbeamercolor{structure}{fg=navy}
+\setbeamerfont{frametitle}{size=\Large,series=\bfseries}
+\setbeamertemplate{frametitle}{\vspace{6pt}\insertframetitle\par\vspace{2pt}{\color{navy!60}\rule{\linewidth}{0.4pt}}}
+\setbeamertemplate{itemize items}{\raisebox{1.5pt}{\scalebox{0.6}{$\blacksquare$}}}
+\setbeamertemplate{footline}{\hspace{1.2em}{\color{mute}\scriptsize 黃士育 \enspace NCU \enspace|\enspace AI CUP 2026 Solar Panel Inspection}\hfill{\color{mute}\scriptsize\insertframenumber}\hspace{1.2em}\vspace{6pt}}
+\setlength{\leftmargini}{1.1em}
+\newcommand{\src}[1]{{\color{mute}\scriptsize #1}}
+
+\begin{document}
+
+% 1
+\begin{frame}[plain]
+\vspace{2.2cm}
+{\color{navy}\LARGE\bfseries Solar Panel Defect Detection\\and Root Cause Analysis\par}
+\vspace{4pt}
+{\large Final Report\par}\vspace{2pt}
+{\normalsize From a Locate--Classify--Explain Pipeline to Site-Level Data Generation\par}
+\vspace{4pt}{\color{navy!60}\rule{0.85\linewidth}{0.4pt}}\par\vspace{10pt}
+黃士育 \quad 國立中央大學 114502540\par
+{\color{mute}Intro to AI (TAICA 115-1) \;·\; Final Project \;·\; AI CUP 2026}
+\end{frame}
+
+% 2
+\begin{frame}{任務}
+\begin{columns}[T]
+\begin{column}{0.40\textwidth}
+\begin{itemize}\setlength{\itemsep}{8pt}
+\item 輸入：同一陣列的可見光（EO）與熱像（IR）
+\item 輸出：每片模組的框、狀態（正常／裂痕／熱點）、中文成因
+\item $S = 0.7\,\mathrm{F1}_{\mathrm{TIoU}} + 0.3\,\mathrm{F1}_{\mathrm{text}}$
+\item 難點：測試集 28.7\% 的熱像是假色，訓練集沒有
+\end{itemize}
+\end{column}
+\begin{column}{0.58\textwidth}
+\centering
+\includegraphics[width=\linewidth]{figs/ir_domains.png}\\[2pt]
+\src{訓練熱像（灰階）\quad|\quad 測試熱像（假色）\quad|\quad 轉回灰階後}
+\end{column}
+\end{columns}
+\end{frame}
+
+% 3
+\begin{frame}{方法：先框模組，再逐片分類}
+\centering
+\begin{tikzpicture}[font=\small,
+  st/.style={draw=navy, thick, align=center, minimum height=1.15cm, text width=3.7cm, inner sep=2pt},
+  io/.style={draw=mute, align=center, minimum height=1.15cm, text width=1.2cm, inner sep=2pt},
+  ar/.style={-{Stealth[length=5pt]}, thick, navy}, node distance=0.45cm]
+\node[io] (in) {EO\\+ IR};
+\node[st, right=of in] (a) {\textbf{I. 定位}\\\mbox{YOLO26x-seg}\\{\footnotesize Kaggle 2 $\times$ T4 訓練}};
+\node[st, right=of a] (b) {\textbf{II. 分類}\\每片模組判一次\\{\footnotesize 裂痕：DINOv2 ／ 熱點：見下兩頁}};
+\node[st, right=of b] (c) {\textbf{III. 成因}\\跨模態規則\\{\footnotesize 文字分 1.0}};
+\draw[ar] (in) -- (a); \draw[ar] (a) -- (b); \draw[ar] (b) -- (c);
+\end{tikzpicture}
+\vspace{10pt}
+
+\includegraphics[height=3.6cm]{figs/boxes_s052_s067.png}\\
+\src{左：三類各自框，框會跨片、重疊\quad 右：先框模組再分類}
+\end{frame}
+
+% 4
+\begin{frame}{熱點方法一：去樣板殘差}
+\begin{columns}[T]
+\begin{column}{0.5\textwidth}
+\centering
+\includegraphics[width=0.92\linewidth]{figs/template.png}\\
+\src{模組 \hspace{2.2em} 同圖樣板 \hspace{2.2em} 殘差}
+\end{column}
+\begin{column}{0.46\textwidth}
+\begin{itemize}\setlength{\itemsep}{8pt}
+\item 同圖所有模組取中位數 → 樣板
+\item 每片都有的接線盒亮點被減掉
+\item hotspot F1：.445 → .520
+\end{itemize}
+\end{column}
+\end{columns}
+\end{frame}
+
+% 5
+\begin{frame}{熱點方法二：生成整個假色場地}
+\centering
+\includegraphics[width=\linewidth,height=3.6cm,keepaspectratio]{figs/synth_sites.png}\\[6pt]
+\begin{columns}[T]
+\begin{column}{0.46\textwidth}\footnotesize
+\begin{itemize}\setlength{\itemsep}{4pt}
+\item 動機：444 個訓練熱點只來自 5～8 片實體模組
+\item 正常模組排成陣列＋干擾＋依 IEC 標準貼熱點
+\item 不用熱點標註、不用測試影像
+\end{itemize}
+\end{column}
+\begin{column}{0.48\textwidth}\footnotesize
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lcc}
+\toprule
+真實訓練熱像 & 合併 AP & 零熱點場地誤報 \\
+\midrule
+去樣板 & .200 & 802 \\
+場地分類器 & \textbf{.878} & \textbf{76} \\
+\quad 嚴格（排除熱點場地） & .521 & 40 \\
+\bottomrule
+\end{tabular}}
+\end{column}
+\end{columns}
+\end{frame}
+
+% 6
+\begin{frame}{結果}
+\begin{columns}[T]
+\begin{column}{0.6\textwidth}
+\begin{tikzpicture}
+\begin{axis}[width=0.86\linewidth, height=5.4cm, xmin=0.5, xmax=18.5, ymin=0.05, ymax=0.98,
+  xtick={1,...,18}, xticklabels={S001,S006,S011,S013,S016,S022,S027,S032,S036,S043,S052,S067,S073,S077,S083,S088,S092,S095},
+  xticklabel style={rotate=60, anchor=east, font=\tiny}, tick label style={font=\scriptsize},
+  ylabel={Public score}, label style={font=\footnotesize}, grid=major, grid style={gray!20},
+  legend style={font=\tiny, at={(0.98,0.03)}, anchor=south east}]
+\addplot[mark=*, mark size=1.5pt, navy, thick] coordinates {(1,0.1382) (2,0.4130) (3,0.4440) (4,0.4607) (5,0.5191) (6,0.5185) (7,0.7027) (8,0.7405) (9,0.7948) (10,0.7955) (11,0.7983) (12,0.8044) (13,0.8085) (14,0.8154) (15,0.8157) (16,0.8227) (17,0.8285) (18,0.8351)};
+\addplot[dashed, mute] coordinates {(0.5,0.6523) (18.5,0.6523)};
+\legend{ours, official baseline}
+\end{axis}
+\end{tikzpicture}
+\end{column}
+\begin{column}{0.36\textwidth}
+\footnotesize
+\begin{tabular}{lr}
+\toprule
+panel & .936 \\
+crack & .837 \\
+hotspot & .520 \\
+text & 1.000 \\
+\midrule
+\textbf{Public} & \textbf{.8351} \\
+baseline & .6523 \\
+\bottomrule
+\end{tabular}\\[8pt]
+\begin{itemize}\setlength{\itemsep}{3pt}
+\item VLM（Qwen3-VL-4B）零樣本 AP .518，未採用
+\end{itemize}
+\end{column}
+\end{columns}
+\end{frame}
+
+% 7
+\begin{frame}{結論}
+\vspace{1.2cm}
+{\large 標註只來自少數實體樣本時，\\[4pt] 決定性的是「場地」層級的資料生成，而不是更大的模型。\par}
+\vspace{0.8cm}
+\src{70M 偵測器、外部預訓練 DINOv2-L、4B VLM 都無法跨場地；只用生成場地訓練的 1.2M CNN 可以。}
+\end{frame}
+
+\end{document}
